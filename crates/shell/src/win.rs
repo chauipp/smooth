@@ -49,6 +49,8 @@ pub enum Ime {
 /// What happened, in the order it happened. The first number is the window, points are desktop pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
+    DesktopButton(i32),
+    GlobalPress(i32, i32),
     Move(isize, i32, i32),
     Leave(isize),
     Press(isize, Button, i32, i32),
@@ -167,6 +169,95 @@ fn queue(q: &mut VecDeque<Ev>, e: Ev) {
     }
     q.push_back(e);
 }
+// None passes through. Zero consumes the repeat or matching release.
+fn side_step(held: &mut u16, button: u16, down: bool, enabled: bool) -> Option<i32> {
+    let step = match button {
+        1 => 1,
+        2 => -1,
+        _ => return None,
+    };
+    if *held & button != 0 {
+        if !down {
+            *held &= !button;
+        }
+        return Some(0);
+    }
+    if down && enabled {
+        *held |= button;
+        return Some(step);
+    }
+    None
+}
+
+thread_local! {
+    static BUTTONS: Cell<bool> = const { Cell::new(false) };
+    static HELD: Cell<u16> = const { Cell::new(0) };
+    static METER: Cell<bool> = const { Cell::new(false) };
+}
+
+pub struct MouseHook(HHOOK);
+
+impl MouseHook {
+    pub fn install() -> Option<Self> {
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_event), None, 0).ok().map(Self) }
+    }
+    pub fn update(&self, buttons: bool, meter: bool) {
+        BUTTONS.set(buttons);
+        METER.set(meter);
+    }
+}
+
+impl Drop for MouseHook {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.0);
+        }
+    }
+}
+
+// Windows calls this on the installing message loop. Defer COM and layout work.
+unsafe extern "system" fn mouse_event(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32 {
+            let msg = w.0 as u32;
+            match msg {
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    let button = ((*(l.0 as *const MSLLHOOKSTRUCT)).mouseData >> 16) as u16;
+                    let pressed = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+                    let enabled = BUTTONS.get() && pressed(VK_CONTROL) && ![VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(pressed);
+                    let mut held = HELD.get();
+                    if let Some(step) = side_step(&mut held, button, msg == WM_XBUTTONDOWN, enabled) {
+                        HELD.set(held);
+                        if step != 0 {
+                            push(Ev::DesktopButton(step));
+                        }
+                        return LRESULT(1);
+                    }
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if METER.get() => {
+                    let pt = (*(l.0 as *const MSLLHOOKSTRUCT)).pt;
+                    push(Ev::GlobalPress(pt.x, pt.y));
+                }
+                _ => {}
+            }
+        }
+        CallNextHookEx(None, code, w, l)
+    }
+}
+
+#[test]
+fn mouse_trial_buttons() {
+    let mut held = 0;
+    for (button, step) in [(1, 1), (2, -1)] {
+        assert_eq!(side_step(&mut held, button, true, false), None);
+        assert_eq!(side_step(&mut held, button, false, true), None);
+        assert_eq!(side_step(&mut held, button, true, true), Some(step));
+        assert_eq!(side_step(&mut held, button, true, true), Some(0));
+        assert_eq!(side_step(&mut held, button, false, false), Some(0));
+        assert_eq!(side_step(&mut held, button, false, false), None);
+    }
+}
+
 pub fn push(e: Ev) {
     QUEUE.with_borrow_mut(|q| queue(q, e));
     // Many messages are sent, not posted, and `GetMessageW` handles those without returning. A

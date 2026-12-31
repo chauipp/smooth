@@ -1142,7 +1142,13 @@ impl App {
     fn wheel(&mut self, h: isize, turn: win::Wheel, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
-        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else {
+            if self.modal_allows(Slot::Bar(Island::Apps)) && self.screens[n].desktop_strip(&self.st).is_some_and(|r| r.contains(x, y)) {
+                let steps = self.steps.turn(turn.delta, turn.fine, Instant::now());
+                self.wheel_desk(steps);
+            }
+            return;
+        };
         if !self.modal_allows(slot) {
             return;
         }
@@ -1171,10 +1177,10 @@ impl App {
         }
         let island = self.screens[n].surface(slot).and_then(|s| if let What::Island(i) = s.what { Some(i) } else { None });
         let keyboard = place.and_then(|p| self.screens[n].spot(slot, p)).is_some_and(|(s, _)| matches!(s.act, Act::Open(What::Menu(Menu::Keyboard))));
-        if island == Some(Island::Desktops) || island.is_some() && !keyboard && self.st.cfg.bar.scrolling == Scrolling::Desktops {
+        if desktop_wheel_zone(&self.st.cfg.bar, island, keyboard) {
             // Down is on to the next one, as in a list.
             let steps = self.steps.turn(turn.delta, turn.fine, Instant::now());
-            return self.next_desk(-steps as isize);
+            return self.wheel_desk(steps);
         }
         if matches!(island, Some(Island::Pill | Island::Status)) {
             // Fine wheels send many small steps.
@@ -2456,9 +2462,33 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     }
 }
 
+fn desktop_wheel_zone(bar: &Bar, island: Option<Island>, keyboard: bool) -> bool {
+    let Some(i) = island else { return false };
+    i == Island::Desktops || (!keyboard && bar.scrolling == Scrolling::Desktops && (!bar.win10 || matches!(i, Island::Apps | Island::Ai | Island::Disk | Island::Memory | Island::Cpu)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_wheel_zone_matches_the_center_group() {
+        let mut bar = Bar { win10: true, scrolling: Scrolling::Desktops, ..Bar::default() };
+        for i in [Island::Apps, Island::Ai, Island::Disk, Island::Memory, Island::Cpu] {
+            assert!(desktop_wheel_zone(&bar, Some(i), false));
+        }
+        for i in [Island::Start, Island::Pill, Island::Status, Island::Tray] {
+            assert!(!desktop_wheel_zone(&bar, Some(i), false), "{i:?}");
+        }
+        assert!(!desktop_wheel_zone(&bar, None, false));
+        assert!(!desktop_wheel_zone(&bar, Some(Island::Apps), true));
+        bar.scrolling = Scrolling::Volume;
+        assert!(!desktop_wheel_zone(&bar, Some(Island::Apps), false));
+        assert!(desktop_wheel_zone(&bar, Some(Island::Desktops), false));
+        bar.win10 = false;
+        bar.scrolling = Scrolling::Desktops;
+        assert!(desktop_wheel_zone(&bar, Some(Island::Status), false));
+    }
 
     #[test]
     fn win10_meter_waits_across_gaps_and_retargets() {

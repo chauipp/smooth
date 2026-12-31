@@ -636,8 +636,12 @@ impl App {
     }
 
     pub fn main_loop(&mut self) {
+        let mouse = if util::win11() { None } else { win::MouseHook::install() };
         while !self.quit {
             let next = self.settle();
+            if let Some(hook) = &mouse {
+                hook.update(self.st.cfg.bar.desktop_buttons && !self.game && !self.run.hands_off, dismiss_meter(self.panel(), None));
+            }
             // The compositor sends what was changed from inside `GetMessageW`. Waiting in any
             // other way, however similar, leaves its changes lying around until something else happens.
             unsafe {
@@ -1192,6 +1196,18 @@ impl App {
 
     fn event(&mut self, e: Ev) {
         match e {
+            Ev::DesktopButton(step) => self.wheel_desk(step),
+            Ev::GlobalPress(x, y) => {
+                if let Some(panel) = &self.shown.panel {
+                    let hit = self.screen(panel.monitor).and_then(|s| {
+                        let (x, y) = s.point(x - s.m.x, y - s.m.y);
+                        s.hit(&self.st, x, y).map(|(slot, _)| slot)
+                    });
+                    if self.shown.menu.is_none() && dismiss_meter(self.panel(), hit) {
+                        self.close(false);
+                    }
+                }
+            }
             Ev::Active(h, on) => {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
@@ -1679,6 +1695,12 @@ impl App {
             Msg::Keyboard(now) if self.to.keyboard.is_some() => self.typed_with(now),
             Msg::Keyboard(_) => {}
             Msg::Desks(d) => {
+                let old = &st.desks;
+                if !os::util::win11() && !self.game && !old.all[old.shown].id.is_empty() && old.all[old.shown].id != d.all[d.shown].id && !d.all[d.shown].id.is_empty() {
+                    for screen in &mut self.screens {
+                        let _ = screen.desktop_changed(old.shown, d.shown, d.all.len(), st.moves());
+                    }
+                }
                 self.st.desks = d;
                 self.dirty |= topic::APPS;
             }
@@ -2700,6 +2722,7 @@ impl App {
         let island = match &what {
             What::Widget(i) => *i,
             What::Weather | What::Calendar | What::Quick(_) => Island::Status,
+            What::Start if crate::overlay::grows_from(&self.st, &what) == Some(Island::Start) => Island::Start,
             What::Start if floats(&self.st, &what) && self.screen(monitor).is_some_and(|s| s.island(Island::Start).is_some()) => Island::Start,
             What::Start if floats(&self.st, &what) => Island::Apps,
             What::Windows(_) => Island::Apps,
@@ -3749,6 +3772,24 @@ impl App {
 /// instead of opening Smooth's bar and Start menu underneath it.
 fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
     enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
+}
+
+/// Meter panels can stay open without ever owning keyboard focus.
+fn dismiss_meter(panel: Option<&What>, hit: Option<Slot>) -> bool {
+    let Some(What::Widget(i @ (Island::Cpu | Island::Memory | Island::Disk))) = panel else { return false };
+    !matches!(hit, Some(Slot::Pop | Slot::Menu | Slot::Sheet)) && hit != Some(Slot::Bar(*i))
+}
+
+#[test]
+fn mouse_trial_outside() {
+    for i in [Island::Cpu, Island::Memory, Island::Disk] {
+        let panel = Some(&What::Widget(i));
+        assert!(dismiss_meter(panel, None));
+        assert!(dismiss_meter(panel, Some(Slot::Bar(Island::Apps))));
+        assert!(!dismiss_meter(panel, Some(Slot::Bar(i))));
+        assert!(!dismiss_meter(panel, Some(Slot::Pop)));
+    }
+    assert!(!dismiss_meter(Some(&What::Start), None));
 }
 
 /// Does a game have this screen? One that is not seen on any may have them all.

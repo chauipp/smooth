@@ -476,6 +476,8 @@ pub struct Look {
 pub struct Bar {
     /// Separate Start, compact meters and an expandable media and notification button.
     pub win10: bool,
+    /// Ctrl + mouse Back/Forward on Windows 10.
+    pub desktop_buttons: bool,
     pub edge: Edge,
     /// The islands in the middle, and those at the two ends of the screen, each from left to right. None is there twice.
     pub order: Vec<Island>,
@@ -1137,6 +1139,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             win10: true,
+            desktop_buttons: true,
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             left: vec![],
@@ -1257,7 +1260,7 @@ impl Default for SearchCfg {
             files: true,
             everything: false,
             windows_start: false,
-            start_at: StartAt::Pill,
+            start_at: StartAt::Button,
             start_size: StartSize::Normal,
             pinned: true,
             recent: true,

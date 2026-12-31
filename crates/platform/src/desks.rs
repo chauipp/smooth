@@ -5,7 +5,7 @@ use crate::{util, Post};
 use std::sync::Arc;
 use std::time::Duration;
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_F4, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB};
@@ -45,11 +45,78 @@ fn sort_out(ids: &[u8], shown: &[u8], name: impl Fn(&str) -> String) -> Desks {
     }
     Desks { all, shown: ids.iter().position(|i| i == shown).unwrap_or(0) }
 }
-fn read() -> Desks {
+fn current<'a>(ids: &[u8], session: &'a [u8], global: &'a [u8]) -> &'a [u8] {
+    if ids.as_chunks::<16>().0.iter().any(|id| id == session) {
+        session
+    } else {
+        global
+    }
+}
+
+fn session_path() -> Option<String> {
+    let mut id = 0;
+    unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut id).ok()? };
+    Some(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{id}\VirtualDesktops"))
+}
+
+fn read(session: Option<&str>) -> Desks {
     let bytes = |name| util::reg_bytes(HKEY_CURRENT_USER, PLACE, name).unwrap_or_default();
     let name = |id: &str| util::reg_text(HKEY_CURRENT_USER, &format!(r"{PLACE}\Desktops\{id}"), "Name").unwrap_or_default().trim().into();
-    sort_out(&bytes("VirtualDesktopIDs"), &bytes("CurrentVirtualDesktop"), name)
+    let ids = bytes("VirtualDesktopIDs");
+    let local = session.and_then(|p| util::reg_bytes(HKEY_CURRENT_USER, p, "CurrentVirtualDesktop")).unwrap_or_default();
+    sort_out(&ids, current(&ids, &local, &bytes("CurrentVirtualDesktop")), name)
 }
+
+// Internal Windows 10 ABI. Only use this IID and slot order on the tested build.
+mod direct {
+    use windows::core::*;
+    use windows::Win32::System::Com::*;
+
+    #[interface("f31574d6-b682-4cdc-bd56-1827860abec6")]
+    unsafe trait Manager: IUnknown {
+        fn count(&self, n: *mut u32) -> HRESULT;
+        fn move_view(&self, view: *mut core::ffi::c_void, desk: *mut core::ffi::c_void) -> HRESULT;
+        fn movable(&self, view: *mut core::ffi::c_void, yes: *mut i32) -> HRESULT;
+        fn current(&self, desk: *mut Option<IUnknown>) -> HRESULT;
+        fn list(&self, array: *mut Option<IUnknown>) -> HRESULT;
+        fn adjacent(&self, from: *mut core::ffi::c_void, direction: i32, desk: *mut Option<IUnknown>) -> HRESULT;
+        fn switch(&self, desk: *mut core::ffi::c_void) -> HRESULT;
+    }
+
+    pub struct Destination(Manager, IUnknown);
+    impl Destination {
+        pub fn switch(&self) -> bool {
+            unsafe { self.0.switch(self.1.as_raw()).is_ok() }
+        }
+    }
+
+    /// Err means unsupported. Ok(None) means we are already at the edge.
+    pub fn destination(by: isize) -> Result<Option<Destination>> {
+        if crate::util::build() != 19045 {
+            return Err(windows::Win32::Foundation::E_NOTIMPL.into());
+        }
+        unsafe {
+            let shell: IServiceProvider = CoCreateInstance(&GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239), None, CLSCTX_LOCAL_SERVER)?;
+            let manager: Manager = shell.QueryService(&GUID::from_u128(0xc5e0cdca_7b6e_41b2_9fc4_d93975cc467b))?;
+            let mut desktop = None;
+            manager.current(&mut desktop).ok()?;
+            let mut at = desktop.ok_or_else(Error::empty)?;
+            let mut moved = false;
+            for _ in 0..by.unsigned_abs() {
+                let mut next = None;
+                let hr = manager.adjacent(at.as_raw(), if by < 0 { 3 } else { 4 }, &mut next);
+                if hr == HRESULT(0x80028ca1u32 as i32) {
+                    break;
+                }
+                hr.ok()?;
+                at = next.ok_or_else(Error::empty)?;
+                moved = true;
+            }
+            Ok(moved.then_some(Destination(manager, at)))
+        }
+    }
+}
+pub use direct::destination;
 
 struct Event(HANDLE);
 unsafe impl Send for Event {}
@@ -80,25 +147,44 @@ pub fn watch(post: Post<Desks>) -> Option<Watch> {
     let stop = Arc::new(Event::new()?);
     let watch = Watch(stop.clone());
     util::thread("desks", move || unsafe {
-        let mut key = HKEY::default();
-        let Some(changed) = Event::new() else { return };
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(PLACE), None, KEY_NOTIFY, &mut key).is_err() {
-            return;
+        let session = (!util::win11()).then(session_path).flatten();
+        let mut keys = vec![];
+        let mut handles = vec![stop.0];
+        let mut events = vec![];
+        for path in Some(PLACE).into_iter().chain(session.as_deref()) {
+            let Some(event) = Event::new() else { continue };
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_NOTIFY, &mut key).is_ok() {
+                keys.push(key);
+                handles.push(event.0);
+                events.push(event);
+            }
         }
         let mut last = None;
+        let mut fired = None;
         loop {
-            // Before looking, or what changes in between would be missed.
-            let armed = RegNotifyChangeKeyValue(key, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(changed.0), true).is_ok();
-            let now = read();
+            // Each registration is one-shot. Rearm only the key that fired before reading both.
+            let armed = keys
+                .iter()
+                .enumerate()
+                .all(|(i, key)| fired.is_some_and(|n| n != i) || RegNotifyChangeKeyValue(*key, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(events[i].0), true).is_ok());
+            let now = read(session.as_deref());
             if last.as_ref() != Some(&now) {
                 last = Some(now.clone());
                 post(now);
             }
-            if !armed || WaitForMultipleObjects(&[stop.0, changed.0], false, INFINITE) != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            if !armed || keys.is_empty() {
                 break;
             }
+            let result = WaitForMultipleObjects(&handles, false, INFINITE);
+            if result == WAIT_OBJECT_0 || result.0 as usize >= handles.len() {
+                break;
+            }
+            fired = Some(result.0 as usize - 1);
         }
-        let _ = RegCloseKey(key);
+        for key in keys {
+            let _ = RegCloseKey(key);
+        }
     });
     Some(watch)
 }
@@ -147,6 +233,12 @@ mod tests {
         assert_eq!((d.all.len(), d.shown), (2, 1));
         assert_eq!(sort_out(&one, &[], name).shown, 0);
         assert_eq!(sort_out(&[], &two, name), Desks::default(), "nobody has made a second one yet");
+    }
+    #[test]
+    fn session_desktop_takes_precedence() {
+        let ids = [[1; 16], [2; 16]].concat();
+        assert_eq!(current(&ids, &[2; 16], &[1; 16]), &[2; 16]);
+        assert_eq!(current(&ids, &[3; 16], &[1; 16]), &[1; 16]);
     }
     #[test]
     fn watching_ends_when_nobody_cares() {

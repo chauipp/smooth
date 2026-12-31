@@ -381,6 +381,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.backing",
             "bar.locked",
             "bar.scrolling",
+            "bar.desktop_buttons",
         ],
         Page::Islands => &[
             "bar.order",
@@ -715,6 +716,9 @@ fn bar(l: &mut List) {
         l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
     }
     l.pick(tr("Mouse wheel over the bar"), "", picks!(cfg.bar.scrolling, bar.scrolling; tr("Volume") => Scrolling::Volume, tr("Switch desktops") => Scrolling::Desktops));
+    if !smooth_platform::util::win11() {
+        l.toggle("Ctrl + Back / Forward", tr("Switch desktops"), cfg.bar.desktop_buttons, |c| c.bar.desktop_buttons ^= true);
+    }
 }
 
 fn islands(l: &mut List) {

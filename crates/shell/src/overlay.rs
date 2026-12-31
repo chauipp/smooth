@@ -59,13 +59,29 @@ pub struct Cargo {
     pub to: Option<Landing>,
 }
 
+fn wheel_bounds(width: f32, mirrored: bool, start: Rect, system: impl Iterator<Item = Rect>) -> Option<(f32, f32)> {
+    let (left, right) = if mirrored { (system.map(|r| r.right()).fold(0.0, f32::max), start.x) } else { (start.right(), system.map(|r| r.x).fold(width, f32::min)) };
+    (left < right).then_some((left, right))
+}
+
 /// Which island a panel grows out of, if it does.
 pub fn grows_from(st: &State, w: &What) -> Option<Island> {
-    panel_owner(w).filter(|_| !floats(st, w))
+    if floats(st, w) {
+        return None;
+    }
+    if *w == What::Start && st.cfg.search.start_at == StartAt::Button {
+        return Some(Island::Start);
+    }
+    panel_owner(w)
 }
 /// Whether a panel that could grow out of an island opens beside the bar instead. Start can do so on its own.
 pub fn floats(st: &State, w: &What) -> bool {
-    panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && st.cfg.search.start_at != StartAt::Pill)
+    let detached = match st.cfg.search.start_at {
+        StartAt::Button => !views::bar::split_start(st),
+        StartAt::Middle => true,
+        StartAt::Pill => false,
+    };
+    panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && detached)
 }
 
 /// The island that normally expands, even when the panel is set to float.
@@ -236,6 +252,7 @@ pub struct Overlay {
     panels: ContainerVisual,
     touch: Touch,
     style: GlassStyle,
+    silk: Option<crate::silk::Silk>,
     wall: Option<Layer>,
     lens: Lens,
     thumbs: Thumbs,
@@ -329,6 +346,7 @@ impl Overlay {
             panels,
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), edge.inward(-1.0))?,
+            silk: None,
             wall: None,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
@@ -585,7 +603,13 @@ impl Overlay {
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)) });
         // On a screen where its island is left out, a panel floats.
-        let owner = |w: &What| grows_from(st, w).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
+        let owner = |w: &What| {
+            grows_from(st, w).filter(|o| match o {
+                // The split Start button is inserted by layout, outside the configured island list.
+                Island::Start => self.island(Island::Start).is_some(),
+                _ => st.islands_on(self.m.id).any(|i| i == *o),
+            })
+        };
         let grown = panel.as_ref().and_then(|p| Some((owner(&p.what)?, views::size(st, &sh, self.ctx, &p.what))));
         let edge = self.edge;
         let mut places = arrange(st, &sh, &mut self.ctx, panel.as_ref(), grown);
@@ -682,8 +706,8 @@ impl Overlay {
                     // Over the edge, as when it comes alone, once the others have begun to make room.
                     let slides = *i == Island::Pill && what == What::Island(*i);
                     let make = || -> Result<(Surface, Carrier)> {
-                        // Keep the gauge on the leading edge while its label is revealed.
-                        let anchor = if views::bar::inline_meter(st, *i) { (if layout::mirrored(st) { 1.0 } else { 0.0 }, grow.1) } else { grow };
+                        // Keep Start and the gauges pinned to their leading edge while expanding.
+                        let anchor = if *i == Island::Start || views::bar::inline_meter(st, *i) { (if layout::mirrored(st) { 1.0 } else { 0.0 }, grow.1) } else { grow };
                         let s = Surface::new(&cx, &self.style, size, &what, *r, anchor)?;
                         let c = Carrier::new(&self.gfx, &s.glass)?;
                         self.bars.Children()?.InsertAtTop(&c.visual)?;
@@ -1018,7 +1042,19 @@ impl Overlay {
         (2.0 * self.scale).round().max(2.0) as i32
     }
 
-    /// Take clicks exactly where there is glass.
+    /// Transparent gaps normally lie outside the input window. Include only the
+    /// strip between Start and the system controls, never a hidden bar.
+    pub fn desktop_strip(&self, st: &State) -> Option<Rect> {
+        if self.side != Side::Here || !views::bar::split_start(st) || st.cfg.bar.scrolling != smooth_core::config::Scrolling::Desktops {
+            return None;
+        }
+        let start = self.island(Island::Start)?;
+        let system = [Island::Status, Island::Pill, Island::Tray, Island::ShowDesktop].into_iter().filter_map(|i| self.island(i));
+        let (left, right) = wheel_bounds(self.ctx.w, layout::mirrored(st), start, system)?;
+        Some(self.edge.place((self.ctx.w, self.ctx.h), Seat { at: left, len: right - left, off: 0.0, deep: layout::strip(st) }))
+    }
+
+    /// Limit the input window to controls and the active wheel strip.
     fn mask(&mut self, st: &State) {
         let k = self.scale;
         let mut v: Vec<_> = vec![];
@@ -1032,6 +1068,10 @@ impl Overlay {
                 Edge::Right => (r.left, r.top + self.spared, r.right, r.bottom, 0),
                 _ => (r.left, r.top, r.right - self.spared, r.bottom, 0),
             });
+        }
+        if let Some(strip) = self.desktop_strip(st) {
+            let r = px(strip, k);
+            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
         if self.whole(st) {
             let r = self.band_place(st, 0.0);
@@ -1415,6 +1455,16 @@ impl Overlay {
         win::visible(self.input, !gone);
     }
 
+    pub fn desktop_changed(&mut self, old: usize, to: usize, count: usize, animate: bool) -> Result<()> {
+        if self.silk.is_none() {
+            let layer = self.gfx.layer()?;
+            self.panels.Children()?.InsertAtTop(&layer.visual)?;
+            self.silk = Some(crate::silk::Silk::new(layer));
+        }
+        self.silk.as_mut().unwrap().show(old, to, count, animate);
+        Ok(())
+    }
+
     fn span(&mut self, deep: i32) {
         if deep != self.reach {
             self.reach = deep;
@@ -1433,7 +1483,8 @@ impl Overlay {
             || self.held.is_some()
             || self.target.iter().flatten().any(|f| f.at().is_some());
         let furthest = self.bar.iter().map(|b| self.seat(b.1.rect).far()).fold(self.depth, f32::max);
-        let rest = (!open).then(|| ((furthest + REACH) * self.scale).ceil() as i32);
+        let extra = if self.silk.is_some() { 80.0 } else { REACH };
+        let rest = (!open && (self.silk.is_none() || self.edge == Edge::Bottom)).then(|| ((furthest + extra) * self.scale).ceil() as i32);
         let full = if self.edge.upright() { self.m.w } else { self.m.h };
         let left = self.bar.iter().map(|b| b.1.glass.left(now)).max().unwrap_or_default();
         let h = |still| smooth_core::layout::show_height(self.reach, rest, full, still);
@@ -1502,6 +1553,15 @@ impl Overlay {
             win::visible(self.show, false);
         }
         soon(self.hide_at);
+        if let Some(silk) = &self.silk {
+            let bottom = if self.edge == Edge::Bottom { self.depth } else { 0.0 };
+            if let Ok(Some(t)) = silk.tick(now, self.scale, (self.ctx.w, self.ctx.h), bottom) {
+                soon(Some(t));
+            } else {
+                let _ = self.panels.Children().and_then(|c| c.Remove(&silk.layer.visual));
+                self.silk = None;
+            }
+        }
         soon(self.fit(now));
         next
     }
@@ -1641,6 +1701,7 @@ mod tests {
     fn floating_panels_leave_their_islands_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
+        st.cfg.search.start_at = StartAt::Pill;
         for floating in [false, true, false] {
             st.cfg.bar.floating_panels = floating;
             for what in [What::Start, What::Home, What::Player, What::Clips, What::Code, What::Shot, What::Update] {
@@ -1686,6 +1747,34 @@ mod tests {
         }
     }
     #[test]
+    fn wheel_strip_stops_at_the_nearest_system_control() {
+        for width in [1080.0, 2560.0] {
+            let start = rect(8.0, 0.0, 40.0, 40.0);
+            let system = [rect(width - 56.0, 0.0, 48.0, 40.0), rect(width - 244.0, 0.0, 180.0, 40.0)];
+            assert_eq!(wheel_bounds(width, false, start, system.into_iter()), Some((48.0, width - 244.0)));
+            assert_eq!(wheel_bounds(width, true, start.mirror(width), system.into_iter().map(|r| r.mirror(width))), Some((244.0, width - 48.0)));
+            assert_eq!(wheel_bounds(width, false, start, [start].into_iter()), None);
+        }
+    }
+    #[test]
+    fn default_start_expands_its_left_button() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let st = State::new(Default::default(), look);
+        let sh = Gfx::fonts().unwrap();
+        assert_eq!(st.cfg.search.start_at, StartAt::Button);
+        assert_eq!(grows_from(&st, &What::Start), Some(Island::Start));
+        for (w, h) in [(2560.0, 1440.0), (1080.0, 1920.0)] {
+            let mut ctx = Ctx { apps: 0, monitor: 0, w, h };
+            let row = layout::islands(&st, &sh, &mut ctx, None);
+            let from = row.iter().find(|p| p.0 == Island::Start).unwrap().1;
+            let size = views::size(&st, &sh, ctx, &What::Start);
+            let open = layout::islands(&st, &sh, &mut ctx, Some((Island::Start, size)));
+            let menu = open.iter().find(|p| p.0 == Island::Start).unwrap().1;
+            assert_eq!((menu.x, menu.bottom()), (from.x, from.bottom()));
+            assert!(menu.w > from.w && menu.h > from.h);
+        }
+    }
+    #[test]
     fn start_opens_where_it_is_told_to() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
@@ -1693,7 +1782,7 @@ mod tests {
             (st.cfg.bar.floating_panels, st.cfg.bar.edge) = (floating && !edge.upright(), edge);
             for at in [StartAt::Pill, StartAt::Middle, StartAt::Button] {
                 st.cfg.search.start_at = at;
-                assert_eq!(floats(&st, &What::Start), floating || at != StartAt::Pill);
+                assert_eq!(floats(&st, &What::Start), floating || at == StartAt::Middle);
                 assert_eq!(floats(&st, &What::Home), floating, "the others do not care");
             }
         }

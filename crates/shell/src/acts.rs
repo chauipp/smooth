@@ -66,6 +66,32 @@ fn brings_nothing(a: &Act) -> bool {
     )
 }
 
+fn desktop_wheel(steps: i32, desks: &desks::Desks, win11: bool) -> isize {
+    // Windows 10 may omit CurrentVirtualDesktop. Let Windows stop at either end.
+    let by = -(steps as isize);
+    if win11 {
+        bounded_delta(by, desks)
+    } else {
+        by
+    }
+}
+
+fn bounded_delta(by: isize, desks: &desks::Desks) -> isize {
+    let now = desks.shown as isize;
+    (now + by).clamp(0, desks.all.len() as isize - 1) - now
+}
+
+#[test]
+fn desktop_wheel_without_a_current_index() {
+    let unknown = desks::Desks::default();
+    assert_eq!(desktop_wheel(1, &unknown, false), -1);
+    assert_eq!(desktop_wheel(-1, &unknown, false), 1);
+    assert_eq!(desktop_wheel(-2, &unknown, false), 2);
+    assert_eq!(desktop_wheel(3, &unknown, false), -3);
+    assert_eq!(desktop_wheel(0, &unknown, false), 0);
+    assert_eq!(desktop_wheel(1, &unknown, true), 0);
+}
+
 impl App {
     /// Switch something of the network on or off. Answers from before that do not count.
     fn switch(&mut self, c: net::Cmd) {
@@ -91,12 +117,25 @@ impl App {
             self.say(tr("Virtual desktops"), tr("That did not work"));
         }
     }
-    /// So many desktops further, but not past the last or the first one.
-    pub fn next_desk(&mut self, by: isize) {
-        let now = self.st.desks.shown as isize;
-        let to = (now + by).clamp(0, self.st.desks.all.len() as isize - 1);
-        if to != now {
-            self.at_desks(|| desks::go(to - now));
+    pub fn wheel_desk(&mut self, steps: i32) {
+        let by = desktop_wheel(steps, &self.st.desks, util::win11());
+        if by == 0 || self.run.hands_off || self.game {
+            return;
+        }
+        if util::build() != 19045 {
+            return self.next_desk(by);
+        }
+        // Switch on the wheel event itself. Only the window list needs a later refresh.
+        self.close(false);
+        match desks::destination(by) {
+            Ok(None) => {}
+            Ok(Some(target)) if target.switch() => self.after(Tick::Windows, 40),
+            _ => self.next_desk(by),
+        }
+    }
+    fn next_desk(&mut self, by: isize) {
+        if by != 0 {
+            self.at_desks(|| desks::go(by));
         }
     }
     pub fn act(&mut self, a: Act, at: At) {
@@ -282,7 +321,7 @@ impl App {
             }
             Act::ShowDesktop => self.show_desktop(),
             Act::Desktop(n) if n == self.st.desks.shown => self.at_desks(desks::task_view),
-            Act::Desktop(n) => self.next_desk(n as isize - self.st.desks.shown as isize),
+            Act::Desktop(n) => self.next_desk(bounded_delta(n as isize - self.st.desks.shown as isize, &self.st.desks)),
             Act::NewDesktop => self.at_desks(desks::add),
             Act::CloseDesktop => self.at_desks(desks::close),
             Act::TaskView => self.at_desks(desks::task_view),
