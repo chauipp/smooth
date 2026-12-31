@@ -675,11 +675,11 @@ fn shortcut_of(i: &IShellItem2) -> Option<Shortcut> {
     (!id.is_empty()).then_some(Shortcut { id, program: if plain { target } else { String::new() }, file })
 }
 
-/// What is pinned in the Start menu of Windows 11, through the command Windows itself has for writing that down.
+/// Start pins exported by Windows 10 (XML) or Windows 11 (JSON).
 /// Takes a second or two.
 pub fn start_pins() -> Option<Vec<Shortcut>> {
-    use smooth_core::start::{exported, Exported};
-    let pins = exported(&start_layout()?)?;
+    use smooth_core::start::Exported;
+    let pins = layout_pins(&start_layout()?)?;
     let found = pins.into_iter().filter_map(|p| match p {
         Exported::App(id) => item(&id).ok().map(|_| Shortcut { id, ..Default::default() }),
         Exported::Link(file) => {
@@ -699,10 +699,41 @@ fn game_link(file: &str) -> Option<Shortcut> {
 fn game(shortcut: &str) -> Option<&str> {
     shortcut.lines().find_map(|l| l.strip_prefix("URL=")).map(str::trim).filter(|u| u.starts_with(STEAM))
 }
+fn layout_pins(layout: &str) -> Option<Vec<smooth_core::start::Exported>> {
+    use smooth_core::start::Exported;
+    use windows::Data::Xml::Dom::{XmlDocument, XmlElement, XmlLoadSettings};
+
+    let layout = layout.trim_start_matches('\u{feff}').trim_start();
+    if !layout.starts_with('<') {
+        return smooth_core::start::exported(layout);
+    }
+    // Export-StartLayout on 22H2 writes namespaced XML. Ignore taskbar pins and web tiles.
+    let doc = XmlDocument::new().ok()?;
+    let settings = XmlLoadSettings::new().ok()?;
+    settings.SetProhibitDtd(true).ok()?;
+    settings.SetResolveExternals(false).ok()?;
+    doc.LoadXmlWithSettings(&HSTRING::from(layout), &settings).ok()?;
+    let nodes = doc.SelectNodes(h!("/*[local-name()='LayoutModificationTemplate']//*[local-name()='Group']//*[local-name()='Tile' or local-name()='DesktopApplicationTile']")).ok()?;
+    let mut pins = Vec::new();
+    for i in 0..nodes.Length().ok()? {
+        let tile = nodes.Item(i).ok()?.cast::<XmlElement>().ok()?;
+        let attr = |key: &str| {
+            let value = tile.GetAttribute(&HSTRING::from(key)).ok()?.to_string();
+            (!value.trim().is_empty()).then_some(value)
+        };
+        if let Some(path) = attr("DesktopApplicationLinkPath") {
+            pins.push(Exported::Link(path));
+        } else if let Some(id) = attr("AppUserModelID").or_else(|| attr("DesktopApplicationID")) {
+            pins.push(Exported::App(id));
+        }
+    }
+    (!pins.is_empty()).then_some(pins)
+}
 fn start_layout() -> Option<String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    let path = std::env::temp_dir().join(format!("smooth-{}-start.json", std::process::id()));
+    let ext = if crate::util::win11() { "json" } else { "xml" };
+    let path = std::env::temp_dir().join(format!("smooth-{}-start.{ext}", std::process::id()));
     let mut c = Command::new(crate::util::system(r"WindowsPowerShell\v1.0\powershell.exe"));
     // The path is not a part of the command, so nothing in it can be taken for one.
     c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Export-StartLayout -Path $env:SMOOTH_LAYOUT"]).env("SMOOTH_LAYOUT", &path);
@@ -717,9 +748,9 @@ fn start_layout() -> Option<String> {
     // It has long ended, or it never will.
     let _ = p.kill();
     let _ = p.wait();
-    let json = crate::util::read(&path);
+    let layout = crate::util::read(&path);
     let _ = std::fs::remove_file(path);
-    json
+    layout
 }
 
 /// Where Windows keeps a shortcut to each document that was opened.
@@ -898,6 +929,26 @@ pub fn watch(post: Post<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "reads the current user's Start menu"]
+    fn win10_export() {
+        assert!(!layout_pins(&start_layout().unwrap()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn win10_tiles() {
+        use smooth_core::start::Exported::{App, Link};
+        let xml = r#"<LayoutModificationTemplate xmlns:s="urn:start"><s:Group>
+          <s:Tile AppUserModelID="Photos!App"/>
+          <s:DesktopApplicationTile DesktopApplicationLinkPath="%APPDATA%\A &amp; B.lnk"/>
+          <s:DesktopApplicationTile DesktopApplicationID="Editor"/>
+          <s:Tile/>
+        </s:Group></LayoutModificationTemplate>"#;
+        assert_eq!(layout_pins(xml), Some(vec![App("Photos!App".into()), Link(r"%APPDATA%\A & B.lnk".into()), App("Editor".into())]));
+        assert!(layout_pins("<broken>").is_none());
+        assert!(layout_pins(r#"<!DOCTYPE x [<!ENTITY z "value">]><x/>"#).is_none());
+    }
     #[test]
     fn reads_the_number_of_a_class() {
         let g = GUID::from_u128(0x849d5497_0c74_4be8_a4e0_6f1b2a4f2c11);

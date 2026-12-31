@@ -83,19 +83,25 @@ impl Shared {
                 widths: Default::default(),
                 cut: Default::default(),
                 formats: Default::default(),
-                family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
+                family: RefCell::default(),
                 locale: Default::default(),
                 zero: Cell::new('0'),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
             };
             s.old_icons = !s.has_family(ICONS);
+            s.set_family("");
             Ok(s)
         }
     }
     /// Empty name: the system's own typeface.
     pub fn set_family(&self, name: &str) {
         let sys = name.is_empty() || !self.has_family(name);
-        *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
+        *self.family.borrow_mut() = if sys && self.has_family("Segoe UI Variable Text") && self.has_family("Segoe UI Variable Display") {
+            ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())
+        } else {
+            let family = if sys { "Segoe UI" } else { name };
+            (family.into(), family.into())
+        };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
     }

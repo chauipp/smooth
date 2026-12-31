@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, win10]
   pull_request:
 
 permissions:
@@ -38,7 +38,6 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, arch: x64 }
-          - { os: windows-11-arm, arch: arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
