@@ -392,6 +392,27 @@ impl App {
         }
     }
 
+    fn bar_target(&self, hit: Option<(isize, Slot, Option<Place>)>) -> Option<(isize, Island)> {
+        if !self.st.cfg.bar.win10 || self.st.cfg.bar.edge.upright() {
+            return None;
+        }
+        let (win, Slot::Bar(i @ (Island::Disk | Island::Memory | Island::Cpu | Island::Pill)), _) = hit? else { return None };
+        let s = &self.screens[self.index(win)?];
+        matches!(s.surface(Slot::Bar(i))?.what, What::Island(_)).then_some((s.m.id, i))
+    }
+
+    fn expand_bar(&mut self, next: Option<(isize, Island)>) {
+        if self.st.expanded_bar != next {
+            self.st.expanded_bar = next;
+            self.dirty |= topic::STATS | topic::PILL;
+        }
+    }
+
+    pub fn settle_meter(&mut self) {
+        let next = self.bar_target(self.hover);
+        self.expand_bar(next);
+    }
+
     /// The pointer is at a point of screen `n`, or has left it.
     pub fn point(&mut self, n: usize, at: Option<(f32, f32)>) {
         let win = self.screens[n].input;
@@ -408,6 +429,16 @@ impl App {
         }
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         self.point_at_tray(n, hit, at);
+        // Crossing an icon or the small gap between two rings must not resize the row immediately.
+        let target = self.bar_target(hit);
+        if target != self.bar_target(self.hover) || (!self.waiting(Tick::MeterHover) && target != self.st.expanded_bar) {
+            self.cancel(Tick::MeterHover);
+            if let Some(ms) = meter_delay(self.st.expanded_bar, target) {
+                self.after(Tick::MeterHover, ms);
+            } else {
+                self.expand_bar(target);
+            }
+        }
         if hit == self.hover {
             if let (true, Some(at)) = (over_apps, at) {
                 self.screens[n].lens_to(at);
@@ -1052,7 +1083,11 @@ impl App {
     }
     /// Can this island be dragged now? The settings may stay open meanwhile: they are what says that it can.
     fn can_drag(&self, n: usize, i: Island) -> bool {
-        !self.st.cfg.bar.locked && self.screens[n].side == Side::Here && self.is_island(n, Slot::Bar(i)) && (self.soft || self.panel().is_none_or(in_the_middle))
+        !matches!(i, Island::Start | Island::Music)
+            && !self.st.cfg.bar.locked
+            && self.screens[n].side == Side::Here
+            && self.is_island(n, Slot::Bar(i))
+            && (self.soft || self.panel().is_none_or(in_the_middle))
     }
     /// Take an island that was pressed at `px`; it stays under the pointer the way it was taken.
     fn take_island(&mut self, n: usize, i: Island, px: f32, x: f32) {
@@ -2401,6 +2436,15 @@ fn clicked_again(from: (i32, i32), at: (i32, i32), since: Duration, empty: bool)
     !pointer_moved(&mut Some(from), at) && (empty || since < Duration::from_millis(500))
 }
 
+fn meter_delay(open: Option<(isize, Island)>, target: Option<(isize, Island)>) -> Option<u64> {
+    match (open, target) {
+        _ if open == target => None,
+        (_, Some((_, Island::Pill))) | (Some((_, Island::Pill)), None) => None,
+        (_, None) => Some(90),
+        _ => Some(150),
+    }
+}
+
 fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     match *origin {
         Some(start) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) <= 4 => false,
@@ -2415,6 +2459,18 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win10_meter_waits_across_gaps_and_retargets() {
+        let ram = Some((1, Island::Memory));
+        let cpu = Some((1, Island::Cpu));
+        assert_eq!(meter_delay(None, ram), Some(150));
+        assert_eq!(meter_delay(ram, None), Some(90));
+        assert_eq!(meter_delay(ram, ram), None);
+        assert_eq!(meter_delay(ram, cpu), Some(150));
+        assert_eq!(meter_delay(ram, Some((2, Island::Memory))), Some(150));
+        assert_eq!(meter_delay(None, Some((1, Island::Pill))), None);
+    }
 
     #[test]
     fn a_whole_window_shows_after_a_rest_and_changes_at_once() {

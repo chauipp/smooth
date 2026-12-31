@@ -639,6 +639,10 @@ impl Overlay {
             }
         };
         let mut shut = false;
+        // Use one critically damped curve for width and neighbour positions in both directions.
+        // Mixing panel and retreat springs lets a moving neighbour overtake the expanding edge.
+        let resizing_meter =
+            panel.is_none() && places.iter().any(|(i, r)| views::bar::inline_meter(st, *i) && self.surface(Slot::Bar(*i)).is_some_and(|s| matches!(s.what, What::Island(_)) && s.rect.w != r.w));
         let mut old = std::mem::take(&mut self.bar);
         for (i, r) in &places {
             let what = panel.as_ref().map(|p| &p.what).filter(|_| grown.is_some_and(|(owner, _)| owner == *i)).cloned().unwrap_or(What::Island(*i));
@@ -651,6 +655,7 @@ impl Overlay {
                     // Growing swings a little, going back does not.
                     let spring = match panel {
                         _ if held || unseen => None,
+                        _ if resizing_meter => motion.feedback(),
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
@@ -665,7 +670,7 @@ impl Overlay {
                                 self.bars.Children()?.InsertAtTop(&c.visual)?;
                             }
                         }
-                        if *i == Island::Apps {
+                        if matches!(*i, Island::Apps | Island::Start) {
                             s.page.turn(&cx, panel.as_ref().is_some_and(|p| p.what == What::Start))?;
                         }
                         painted
@@ -677,7 +682,9 @@ impl Overlay {
                     // Over the edge, as when it comes alone, once the others have begun to make room.
                     let slides = *i == Island::Pill && what == What::Island(*i);
                     let make = || -> Result<(Surface, Carrier)> {
-                        let s = Surface::new(&cx, &self.style, size, &what, *r, grow)?;
+                        // Keep the gauge on the leading edge while its label is revealed.
+                        let anchor = if views::bar::inline_meter(st, *i) { (if layout::mirrored(st) { 1.0 } else { 0.0 }, grow.1) } else { grow };
+                        let s = Surface::new(&cx, &self.style, size, &what, *r, anchor)?;
                         let c = Carrier::new(&self.gfx, &s.glass)?;
                         self.bars.Children()?.InsertAtTop(&c.visual)?;
                         Ok((s, c))
@@ -709,7 +716,13 @@ impl Overlay {
             self.freshen();
         }
         for (i, s) in old {
-            note(s.glass.pop_out(motion.popover()));
+            if i == Island::Music && st.moves() {
+                let time = Duration::from_millis(300);
+                note(s.glass.fade_out(time));
+                note(smooth_compose::glass::zoom(&s.glass.root, None, 0.05, time));
+            } else {
+                note(s.glass.pop_out(motion.popover()));
+            }
             let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
             if let (Island::Pill, Some(c)) = (i, &c) {
                 note(c.leave(self.away(st, s.rect, 0.0, 0.72), motion.sink(), Duration::ZERO, motion.popover(), None));
@@ -1558,6 +1571,31 @@ fn pixels(r: Rect, scale: f32, (x, y): (i32, i32)) -> Option<[i16; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win10_meter_motion_tracks_neighbours_and_reverses_smoothly() {
+        use smooth_motion::Animated;
+        let motion = Motion::default();
+        let spring = motion.feedback().unwrap();
+        for (from, to) in [(40.0, 148.0), (148.0, 40.0)] {
+            for step in 1..=20 {
+                let t = step as f32 * 0.01;
+                let w = spring.sample(from, 0.0, to, t).0;
+                let x = spring.sample(500.0 - from, 0.0, 500.0 - to, t).0;
+                assert!((x + w - 500.0).abs() < 0.01);
+                assert!(w > 40.0 && w < 148.0);
+            }
+        }
+        let now = std::time::Instant::now();
+        let mut w = Animated::new(40.0);
+        w.go(now, 148.0, Some(spring));
+        let turn = now + std::time::Duration::from_millis(85);
+        let before = w.at(turn);
+        w.go(turn, 40.0, Some(spring));
+        let after = w.at(turn);
+        assert!((before.0 - after.0).abs() < 0.01 && (before.1 - after.1).abs() < 0.01);
+        assert!(Motion { reduced: true, ..motion }.feedback().is_none());
+    }
     #[test]
     fn an_icon_has_a_place_on_the_desktop() {
         let icon = rect(300.0, 20.0, 24.0, 24.0);

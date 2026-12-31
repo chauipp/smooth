@@ -212,6 +212,10 @@ impl SearchCfg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Island {
+    #[serde(skip)]
+    Start,
+    #[serde(skip)]
+    Music,
     Status,
     Pill,
     Apps,
@@ -253,7 +257,7 @@ impl Island {
     }
     /// The pill, the apps and the clock are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
-        matches!(self, Island::Pill | Island::Apps | Island::Status)
+        matches!(self, Island::Start | Island::Music | Island::Pill | Island::Apps | Island::Status)
     }
 }
 
@@ -470,6 +474,8 @@ pub struct Look {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
+    /// Separate Start, compact meters and an expandable media and notification button.
+    pub win10: bool,
     pub edge: Edge,
     /// The islands in the middle, and those at the two ends of the screen, each from left to right. None is there twice.
     pub order: Vec<Island>,
@@ -1130,6 +1136,7 @@ impl Default for Bar {
     fn default() -> Self {
         use Island::*;
         Self {
+            win10: true,
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             left: vec![],

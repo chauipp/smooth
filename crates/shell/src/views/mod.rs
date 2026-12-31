@@ -94,9 +94,10 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | KEYBOARD | WEATHER,
         What::Island(I::Status) => CLOCK | SECOND | NET | SOUND | POWER | WEATHER | PRIVACY | KEYBOARD,
         What::Island(I::Tray) | What::Widget(I::Tray) => TRAY | ICONS,
+        What::Island(I::Music) => MEDIA | PLAYERS | ICONS,
         What::Island(I::ShowDesktop) => 0,
         What::Island(I::Desktops) => APPS,
-        What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
+        What::Island(I::Start | I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::Memory) => MEMORY,
         What::Island(I::Cpu) => CPU,
         What::Island(I::Gpu) => GPU,
@@ -183,6 +184,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
                 }
             } + if st.pill_lies(monitor) { " lies" } else { "" },
         ),
+        What::Island(i) if bar::inline_meter(st, *i) && st.expanded_bar == Some((monitor, *i)) => (format!("{i:?}"), "details".into()),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
@@ -298,6 +300,23 @@ pub fn body(ui: &mut Ui, w: &What) {
 mod tests {
     use super::*;
     #[test]
+    fn win10_meter_details_fade_both_ways() {
+        use smooth_core::config::Island;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        for i in [Island::Disk, Island::Memory, Island::Cpu] {
+            let w = What::Island(i);
+            let compact = key(&st, &w, 0);
+            st.expanded_bar = Some((0, i));
+            let full = key(&st, &w, 0);
+            assert_eq!(change(&compact, &full), Change::Content);
+            assert_eq!(change(&compact, &key(&st, &w, 1)), Change::InPlace);
+            st.expanded_bar = None;
+            assert_eq!(change(&full, &key(&st, &w, 0)), Change::Content);
+        }
+    }
+
+    #[test]
     fn only_the_list_changes_under_the_same_chrome() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
@@ -322,6 +341,7 @@ mod tests {
         assert!(flows(&tip("#ff0000"), &tip("#ff0011")) && !flows(&tip("One icon"), &tip("Another")));
         let pill = |st: &State, monitor| key(st, &What::Island(smooth_core::config::Island::Pill), monitor);
         st.track = Some(crate::state::tests::track("player", true));
+        st.cfg.bar.win10 = false;
         let plain = pill(&st, 1);
         st.keys = Some(Keys { monitor: 1, width: 200.0, hold: false });
         assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::Content, Change::InPlace));

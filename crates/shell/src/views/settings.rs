@@ -317,6 +317,8 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Tray => tr("Tray icons"),
         Island::Desktops => tr("Virtual desktops"),
         Island::Pill => tr("Pill"),
+        Island::Start => tr("Start"),
+        Island::Music => tr("Music"),
         Island::Apps => tr("Apps"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
@@ -364,6 +366,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "look.album_colour",
         ],
         Page::Bar => &[
+            "bar.win10",
             "bar.edge",
             "bar.all_screens",
             "bar.screens",
@@ -692,6 +695,12 @@ fn bar(l: &mut List) {
         l.toggle(tr("Come out when a program wants you"), tr("And stay until you have looked at it"), cfg.bar.on_alert, |c| c.bar.on_alert ^= true);
     }
     l.section(tr("Layout"));
+    l.toggle("Windows 10", &format!("{} · {} · {}", tr("Start"), tr("Apps"), tr("Notifications")), cfg.bar.win10, |c| {
+        c.bar.win10 ^= true;
+        if c.bar.win10 {
+            c.bar.arrange(Layout::Middle);
+        }
+    });
     let layout = |to: Layout| -> Change { Rc::new(move |c: &mut Config| c.bar.arrange(to)) };
     let now = cfg.bar.layout();
     l.pick(tr("Islands"), "", &[(tr("Middle"), Layout::Middle), (tr("As in Windows"), Layout::Windows)].map(|(name, to)| (name, now == Some(to), layout(to))));

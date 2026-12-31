@@ -40,6 +40,13 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let (edge, margin) = (bar.edge, bar.distance);
     let (width, grown) = (edge.turn((ctx.w, ctx.h)).0, grown.filter(|_| !edge.upright()));
     let order: Vec<_> = st.islands_on(ctx.monitor).collect();
+    let split = bar::split_start(st) && order.contains(&Island::Apps);
+    let zone = |i| match i {
+        Island::Start | Island::Music => Some(Zone::Left),
+        Island::Pill if split => Some(Zone::Right),
+        Island::Status | Island::Pill | Island::Tray if split && bar.zone(i) == Some(Zone::Middle) => Some(Zone::Right),
+        _ => bar.zone(i),
+    };
     let at = |i: Island| order.iter().position(|o| *o == i).unwrap_or(0);
     let from_pill = |i: Island| at(i).abs_diff(at(Island::Pill));
     let long = |ctx: Ctx, i: Island| match i {
@@ -47,6 +54,12 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         _ => edge.turn(bar::size(st, sh, ctx, i)).0,
     };
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { long(*ctx, *i) } }).collect();
+    if split && (bar.start_button != smooth_core::config::StartButton::Hidden || !st.cfg.general.win_key || st.tasks_on(ctx.monitor).is_empty()) {
+        items.insert(0, Item { kind: Island::Start, w: bar::SLOT });
+        if st.bar_song().is_some() && width >= 720.0 {
+            items.insert(1, Item { kind: Island::Music, w: long(*ctx, Island::Music) });
+        }
+    }
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
     // A panel that grows out of the pill brings it back while it is open.
@@ -54,34 +67,54 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         items.retain(|i| i.kind != Island::Pill);
     }
     // The apps take what the others leave.
-    let always = if bar.recycle_bin { 2.0 } else { 1.0 } * bar::SLOT;
+    let always = (if bar.recycle_bin { 1.0 } else { 0.0 } + if split { 0.0 } else { 1.0 }) * bar::SLOT;
+    let expanded =
+        st.expanded_bar.filter(|(monitor, i)| *monitor == ctx.monitor && split && matches!(i, Island::Disk | Island::Memory | Island::Cpu) && zone(*i) == Some(Zone::Middle)).map(|(_, i)| i);
     let owner = grown.map(|(i, _)| i);
     let (n, titles) = (st.tasks_on(ctx.monitor).len(), bar::titles(st, *ctx).1);
     loop {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
         let (least, room) = (10.0 + always, width - margin * 2.0 - others - titles);
         ctx.apps = fit_apps(n, bar::SLOT, least, room);
-        if ctx.apps >= n.min(4) && room >= least {
+        if ctx.apps >= n.min(if expanded.is_some() { 1 } else { 4 }) && room >= least {
             break;
         }
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first. What only is to be
         // clicked goes after all that is to be read.
         let rank = |i: Island| (!matches!(i, Island::Tray | Island::Desktops | Island::ShowDesktop), from_pill(i));
         // Keep the island showing an open panel even if its button would no longer fit.
-        let Some(out) = items.iter().map(|i| i.kind).filter(|i| !i.fixed() && Some(*i) != owner).max_by_key(|i| rank(*i)) else { break };
+        let Some(out) = items.iter().map(|i| i.kind).filter(|i| !i.fixed() && Some(*i) != owner && Some(*i) != expanded).max_by_key(|i| rank(*i)) else { break };
         items.retain(|i| i.kind != out);
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = long(*ctx, Island::Apps);
     }
-    let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| bar.zone(i.kind) == Some(z)).copied().collect::<Vec<_>>());
+    let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| zone(i.kind) == Some(z)).copied().collect::<Vec<_>>());
     let mut placed = rows([&left, &middle, &right], width, GAP, margin);
+    // Keep everything after the meter (especially app launchers) at its resting position.
+    // Near Start, shift the row right only by the part that cannot open to the left.
+    if let Some(i) = expanded.filter(|_| grown.is_none()) {
+        let mut compact = middle.clone();
+        if let Some(meter) = compact.iter_mut().find(|p| p.kind == i) {
+            meter.w = bar::H;
+            let rest = rows([&left, &compact, &right], width, GAP, margin);
+            let from = left.len();
+            let end = from + middle.len();
+            let limit = left.iter().fold(margin, |x, item| x + item.w + GAP);
+            // Overflow drops whole slots and can leave a new gap before the hovered ring.
+            let available = (placed[from].x - limit).max(0.0);
+            let shift = if ctx.apps < n { available } else { (placed[end - 1].x + placed[end - 1].w - rest[end - 1].x - rest[end - 1].w).clamp(0.0, available) };
+            for p in &mut placed[from..end] {
+                p.x -= shift;
+            }
+        }
+    }
     if let Some((i, s)) = grown {
         // A panel stays over its island. At an end of the bar it opens towards the middle, and next to the pill away from that.
-        let hold = match bar.zone(i) {
+        let hold = match zone(i) {
             Some(Zone::Left) => 0.0,
             Some(Zone::Right) => 1.0,
-            _ if bar.zone(Island::Pill) != Some(Zone::Middle) => 0.5,
+            _ if zone(Island::Pill) != Some(Zone::Middle) => 0.5,
             _ => match at(i).cmp(&at(Island::Pill)) {
                 Ordering::Less => 1.0,
                 Ordering::Equal => 0.5,
@@ -434,6 +467,88 @@ mod tests {
         }
     }
     #[test]
+    fn win10_hover_retains_the_pointer_on_crowded_screens() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1280.0, 800.0);
+        st.tasks = (0..40).map(|i| smooth_core::tasks::Task { id: i.to_string(), pinned: true, ..Default::default() }).collect();
+        for width in (800..2600).step_by(31) {
+            ctx.w = width as f32;
+            st.expanded_bar = None;
+            let rest = islands(&st, &sh, &mut ctx, None);
+            for &(i, r) in &rest {
+                if !matches!(i, Island::Disk | Island::Memory | Island::Cpu) {
+                    continue;
+                }
+                st.expanded_bar = Some((ctx.monitor, i));
+                let open = islands(&st, &sh, &mut ctx, None);
+                let target = open.iter().find(|p| p.0 == i).unwrap().1;
+                assert!(target.contains(r.cx(), r.cy()), "{width} {i:?} {r:?} {target:?}");
+                assert!(open.windows(2).all(|w| w[0].1.right() <= w[1].1.x));
+            }
+        }
+    }
+
+    #[test]
+    fn win10_hover_keeps_apps_still() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        st.tasks = (0..10).map(|i| smooth_core::tasks::Task { id: i.to_string(), pinned: true, ..Default::default() }).collect();
+        let rest = islands(&st, &sh, &mut ctx, None);
+        let at = |row: &[(Island, Rect)], i| row.iter().find(|p| p.0 == i).unwrap().1;
+        for i in [Island::Disk, Island::Memory, Island::Cpu] {
+            st.expanded_bar = Some((ctx.monitor, i));
+            let open = islands(&st, &sh, &mut ctx, None);
+            assert_eq!(at(&open, Island::Apps), at(&rest, Island::Apps));
+            assert_eq!(at(&open, i).right(), at(&rest, i).right());
+            assert!(open.windows(2).all(|w| w[0].1.right() <= w[1].1.x));
+        }
+    }
+
+    #[test]
+    fn music_and_volume_stay_on_opposite_sides() {
+        let sh = shared();
+        for (w, h) in [(2560.0, 1440.0), (1080.0, 1920.0)] {
+            let (mut ctx, mut st) = screen(w, h);
+            st.track = Some(crate::state::tests::track("player", true));
+            st.update_music_bar(std::time::Instant::now());
+            assert_ne!(st.pill(0), Pill::Media);
+            let places = islands(&st, &sh, &mut ctx, None);
+            let at = |i| places.iter().find(|p| p.0 == i).unwrap().1;
+            assert_eq!(at(Island::Music).x, at(Island::Start).right() + GAP);
+            assert!(at(Island::Pill).x > w / 2.0);
+            let music = at(Island::Music);
+            let now = std::time::Instant::now();
+            st.volume_until = Some(now + std::time::Duration::from_secs(2));
+            assert_eq!(st.pill(0), Pill::Volume);
+            assert!(islands(&st, &sh, &mut ctx, None).contains(&(Island::Music, music)));
+            st.track.as_mut().unwrap().playing = false;
+            st.update_music_bar(now);
+            st.track = None;
+            st.update_music_bar(now + std::time::Duration::from_secs(20));
+            assert_eq!(st.music_until, Some(now + std::time::Duration::from_secs(60)));
+            assert!(islands(&st, &sh, &mut ctx, None).contains(&(Island::Music, music)));
+            st.track = Some(crate::state::tests::track("other", true));
+            st.update_music_bar(now + std::time::Duration::from_secs(59));
+            assert_eq!(st.music_until, None);
+        }
+    }
+    #[test]
+    fn win10_bar_groups() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(2547.0, 1080.0);
+        let places = islands(&st, &sh, &mut ctx, None);
+        let at = |i| places.iter().find(|p| p.0 == i).unwrap().1;
+        assert_eq!(at(Island::Start).x, st.cfg.bar.distance);
+        assert!(at(Island::Status).x > ctx.w * 0.75);
+        for i in [Island::Disk, Island::Memory, Island::Cpu] {
+            assert!(at(i).w <= 44.0);
+            st.expanded_bar = Some((ctx.monitor, i));
+            assert!(bar::size(&st, &sh, ctx, i).0 > at(i).w);
+            st.expanded_bar = None;
+        }
+    }
+
+    #[test]
     fn start_and_search_share_an_anchor() {
         let (ctx, mut st) = screen(1920.0, 1080.0);
         st.cfg.bar.magnify = false;
@@ -449,6 +564,7 @@ mod tests {
     fn the_button_for_the_desktop_goes_to_the_corner() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1536.4, 864.0);
+        st.cfg.bar.win10 = false; // Original centered row with only Show Desktop on the right.
         let before = islands(&st, &sh, &mut ctx, None);
         st.cfg.bar.put(Island::ShowDesktop, Some(Zone::Right));
         let mut after = islands(&st, &sh, &mut ctx, None);
@@ -510,6 +626,7 @@ mod tests {
     fn what_is_clicked_stays_longer_than_what_is_read() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1000.0, 900.0);
+        st.cfg.bar.win10 = false; // Exercise eviction with full-width meters.
         spread(&mut st);
         let v = islands(&st, &sh, &mut ctx, None);
         let on = |i| v.iter().any(|x| x.0 == i);
@@ -555,6 +672,7 @@ mod tests {
         let sh = shared();
         for i in [Island::Cpu, Island::Ai, Island::Wallpaper] {
             let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            st.cfg.bar.win10 = false; // This measurement assumes one contiguous row.
             st.cfg.bar.order = vec![Island::Apps, Island::Pill, i, Island::Status];
             let row = islands(&st, &sh, &mut ctx, None);
             // Just too narrow for the button at rest.
@@ -702,6 +820,7 @@ mod tests {
         let sh = shared();
         for order in [[Island::Status, Island::Pill, Island::Apps], [Island::Apps, Island::Pill, Island::Status]] {
             let (mut ctx, mut st) = screen(2560.0, 1440.0);
+            st.cfg.bar.win10 = false; // A centered pill pushes apps in either direction.
             st.cfg.bar.order = order.to_vec();
             let open = islands(&st, &sh, &mut ctx, Some((Island::Pill, (640.0, 615.0))));
             let rest = islands(&st, &sh, &mut ctx, None);

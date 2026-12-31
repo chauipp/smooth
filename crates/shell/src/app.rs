@@ -75,6 +75,8 @@ pub enum Tick {
     /// The pointer has rested on the preview of a window.
     Peek,
     Tip,
+    /// The pointer has settled on a resource meter, or left the row.
+    MeterHover,
     /// The pointer has rested on the music in the pill.
     Keys,
     /// The next line of the song.
@@ -867,6 +869,7 @@ impl App {
             st.code.as_ref().map(|c| c.until),
             st.shot.map(|s| s.until),
             st.gives_way(),
+            st.music_until,
         ];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
@@ -970,6 +973,11 @@ impl App {
                         self.close(false);
                     }
                 }
+                if self.st.music_until.is_some_and(|end| end <= now) {
+                    self.st.last_song = None;
+                    self.st.music_until = None;
+                    self.dirty |= topic::MEDIA;
+                }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
             }
@@ -1018,6 +1026,8 @@ impl App {
             Tick::Line => self.dirty |= topic::MEDIA,
             Tick::Lyrics => self.ask_lyrics(),
             // Nothing may change between press and release.
+            Tick::MeterHover if !matches!(self.grab, crate::input::Grab::None) => self.after(Tick::MeterHover, 60),
+            Tick::MeterHover => self.settle_meter(),
             Tick::Keys if !matches!(self.grab, crate::input::Grab::None) => self.after(Tick::Keys, 140),
             Tick::Keys => {
                 if let Some((monitor, width)) = self.over_music() {
@@ -1555,6 +1565,7 @@ impl App {
         }
         st.silent = t.as_ref().filter(|t| !t.playing).map(|_| st.silent.unwrap_or_else(Instant::now));
         st.track = t;
+        st.update_music_bar(Instant::now());
         self.dirty |= topic::MEDIA;
         self.lyrics();
         if self.st.track.is_none() && self.panel() == Some(&What::Player) {
@@ -2689,6 +2700,7 @@ impl App {
         let island = match &what {
             What::Widget(i) => *i,
             What::Weather | What::Calendar | What::Quick(_) => Island::Status,
+            What::Start if floats(&self.st, &what) && self.screen(monitor).is_some_and(|s| s.island(Island::Start).is_some()) => Island::Start,
             What::Start if floats(&self.st, &what) => Island::Apps,
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,

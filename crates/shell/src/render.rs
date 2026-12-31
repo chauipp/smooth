@@ -144,6 +144,22 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "bar-win10" | "bar-hover-ram" | "bar-hover-pill" | "bar-toast-small" | "bar-toast-wide" => {
+            st.cfg.bar = Default::default();
+            st.cfg.bar.order.retain(|i| *i != Island::Ai);
+            st.code = None;
+            st.agents = None;
+            if name.starts_with("bar-toast-") {
+                st.cfg.alerts.card = smooth_core::config::Corner::Off;
+                st.toast = Some(over(st));
+            }
+            st.expanded_bar = match name {
+                "bar-hover-ram" => Some((1, Island::Memory)),
+                "bar-hover-pill" | "bar-toast-wide" => Some((1, Island::Pill)),
+                _ => None,
+            };
+            return Some(vec![]);
+        }
         "bar-squares" => {
             st.cfg.bar.start_button = StartButton::Squares;
             return Some(vec![]);

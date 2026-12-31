@@ -655,6 +655,8 @@ pub struct State {
     pub wanted: RefCell<HashSet<String>>,
 
     pub track: Option<os::media::Track>,
+    pub last_song: Option<os::media::Track>,
+    pub music_until: Option<Instant>,
     /// Since when it has been silent.
     pub silent: Option<Instant>,
     pub players: Vec<os::media::Player>,
@@ -715,6 +717,7 @@ pub struct State {
     pub light: Option<(f32, Instant)>,
     pub hint: Option<Hint>,
     pub keys: Option<Keys>,
+    pub expanded_bar: Option<(isize, Island)>,
     /// How bright the panel is in percent, if Windows tells.
     pub bright: Option<u8>,
     pub tray: Vec<os::tray::Icon>,
@@ -878,6 +881,8 @@ impl State {
             icons: Default::default(),
             wanted: Default::default(),
             track: None,
+            last_song: None,
+            music_until: None,
             silent: None,
             players: vec![],
             cover: None,
@@ -919,6 +924,7 @@ impl State {
             light: None,
             hint: None,
             keys: None,
+            expanded_bar: None,
             bright: None,
             tray: vec![],
             tray_drag: None,
@@ -1291,6 +1297,24 @@ impl State {
     pub fn music(&self) -> Option<&os::media::Track> {
         self.track.as_ref().filter(|t| self.heard(t))
     }
+    pub fn update_music_bar(&mut self, now: Instant) {
+        if let Some(t) = self.music().filter(|t| t.playing) {
+            self.last_song = Some(t.clone());
+            self.music_until = None;
+        } else if self.last_song.is_some() {
+            self.music_until.get_or_insert(now + Duration::from_secs(60));
+        }
+    }
+
+    pub fn bar_song(&self) -> Option<&os::media::Track> {
+        let last = self.last_song.as_ref().filter(|t| self.heard(t))?;
+        Some(self.music().filter(|t| t.app == last.app).unwrap_or(last))
+    }
+
+    fn pill_music(&self) -> Option<&os::media::Track> {
+        self.music().filter(|_| !crate::views::bar::split_start(self))
+    }
+
     fn heard(&self, t: &os::media::Track) -> bool {
         self.cfg.pill.music && !self.cfg.pill.quiet.contains(&t.app)
     }
@@ -1334,7 +1358,7 @@ impl State {
             Pill::Toast
         } else if self.tells(monitor) && self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
-        } else if self.music().is_some() && self.song_until.is_some_and(|t| t > now) {
+        } else if self.pill_music().is_some() && self.song_until.is_some_and(|t| t > now) {
             Pill::Media
         } else {
             self.pill_rest()
@@ -1344,13 +1368,13 @@ impl State {
     pub fn pill_rest(&self) -> Pill {
         if self.timer.is_some() {
             Pill::Timer
-        } else if self.music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
+        } else if self.pill_music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
             Pill::Media
         } else if let Some((start, title)) = self.next_event() {
             Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.music().is_some() && self.gives_way().is_none_or(|t| t > Instant::now()) {
+        } else if self.pill_music().is_some() && self.gives_way().is_none_or(|t| t > Instant::now()) {
             Pill::Media
         } else {
             Pill::Idle
@@ -1741,6 +1765,7 @@ pub mod tests {
     #[test]
     fn a_new_song_is_shown_for_a_moment_if_that_is_wanted() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.bar.win10 = false;
         let song = |title: &str, playing| os::media::Track { title: title.into(), ..track("a", playing) };
         let (a, b) = (song("One", true), song("Two", true));
         assert!(st.song_news(Some(&a)).is_none(), "it was already playing when Smooth began");
@@ -1760,6 +1785,7 @@ pub mod tests {
     #[test]
     fn music_that_is_left_out_is_not_in_the_pill() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.bar.win10 = false;
         st.track = Some(track("video", true));
         assert_eq!(st.pill(0), Pill::Media);
         st.cfg.pill.quiet = vec!["video".into()];
@@ -1772,6 +1798,7 @@ pub mod tests {
     #[test]
     fn music_paused_in_the_pill_stays_there() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.bar.win10 = false;
         st.track = Some(track("player", false));
         st.events = vec![Event { title: "Dentist".into(), place: String::new(), start: st.now + 600, end: st.now + 1200, all_day: false, link: None }];
         assert!(matches!(st.pill(0), Pill::Next(..)));
@@ -1783,6 +1810,7 @@ pub mod tests {
     #[test]
     fn silent_music_gives_way_to_what_was_chosen() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.bar.win10 = false;
         st.track = Some(track("player", false));
         let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
         st.silent = ago(400);
